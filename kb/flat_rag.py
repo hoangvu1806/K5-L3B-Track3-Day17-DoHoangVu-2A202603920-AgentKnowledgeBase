@@ -33,8 +33,11 @@ def generate(question: str, context: str, max_tokens: int = 500) -> str:
 
 def closed_book(question: str) -> dict:
     """No retrieval at all: what does the model 'know' about a fictional SDK? (expect hallucination)"""
-    text = llm.chat(f"Question about the Graph Nexus JavaScript SDK: {question}\nAnswer concisely.",
-                    system="You are a helpful JavaScript expert.", tier="strong", max_tokens=500)
+    prompt = f"Question about the Graph Nexus JavaScript SDK: {question}\nAnswer concisely."
+    for budget in (500, 4096):
+        text = llm.chat(prompt, system="You are a helpful JavaScript expert.", tier="strong", max_tokens=budget)
+        if text.strip():
+            break
     return {"answer": text.strip(), "pages": [], "context_tokens": 0}
 
 

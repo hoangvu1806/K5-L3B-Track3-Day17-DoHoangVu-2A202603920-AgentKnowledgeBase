@@ -86,18 +86,50 @@ def page_notes(page: dict) -> dict:
     """Summary, topics (filtered to TOPICS, default ['examples'] for example pages else
     ['getting-started']) and facts (list of str) for one page. Use the fast tier.
     Send the page as 'Title / slug / section / markdown (first ~6000 chars)' plus the topic list."""
-    # Part 4 — TODO: prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics
-    raise NotImplementedError("TODO(Part 4): prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics")
+    topic_list = "\n".join(f"- {name}: {description}" for name, description in TOPICS.items())
+    prompt = (
+        f"Available topics:\n{topic_list}\n\n"
+        f"Title: {page['title']}\nSlug: {page['slug']}\nSection: {page['section']}\n\n"
+        f"Markdown:\n{page['markdown'][:6000]}"
+    )
+    for budget in (4096, 8192):
+        text = llm.chat(prompt, system=NOTES_SYSTEM, tier="fast", max_tokens=budget)
+        notes = llm.parse_json(text)
+        if not isinstance(notes, dict):
+            # Some completions close the object immediately after the last fact.
+            repaired = re.sub(r'("\s*)}(\s*)$', r'\1]}\2', text)
+            if repaired != text:
+                notes = llm.parse_json(repaired)
+        if isinstance(notes, dict):
+            break
+    if not isinstance(notes, dict):
+        notes = {}
+
+    summary = notes.get("summary")
+    raw_topics = notes.get("topics")
+    raw_facts = notes.get("facts")
+    topics = []
+    if isinstance(raw_topics, list):
+        topics = list(dict.fromkeys(t for t in raw_topics if isinstance(t, str) and t in TOPICS))[:3]
+    facts = []
+    if isinstance(raw_facts, list):
+        facts = list(dict.fromkeys(f.strip() for f in raw_facts if isinstance(f, str) and f.strip()))[:10]
+    fallback = "examples" if page["section"] == "examples" else "getting-started"
+    return {
+        "summary": summary.strip() if isinstance(summary, str) and summary.strip() else page["title"],
+        "topics": topics or [fallback],
+        "facts": facts,
+    }
 
 
 def enrich(pages: list[dict]) -> dict[str, dict]:
-    cached = json.loads(NOTES_FILE.read_text()) if NOTES_FILE.exists() else {}
+    cached = json.loads(NOTES_FILE.read_text(encoding="utf-8")) if NOTES_FILE.exists() else {}
     todo = [p for p in pages if p["slug"] not in cached]
     if todo:
         print(f"  enriching {len(todo)} pages with {config.WORKERS} workers ...")
         for page, notes in zip(todo, llm.pmap(page_notes, todo)):
             cached[page["slug"]] = notes
-        NOTES_FILE.write_text(json.dumps(cached, indent=1, ensure_ascii=False))
+        NOTES_FILE.write_text(json.dumps(cached, indent=1, ensure_ascii=False), encoding="utf-8")
     return {p["slug"]: cached[p["slug"]] for p in pages}
 
 
@@ -115,8 +147,20 @@ def find_near_duplicates(pages: list[dict], threshold: float = 0.5) -> dict[str,
     (so timeline-js-* wins over timeline-react-*). Compare only pages from different sections
     to keep it fast. Never map a canonical page to something else.
     """
-    # Part 4 — TODO: pairwise Jaccard on shingles across sections
-    raise NotImplementedError("TODO(Part 4): pairwise Jaccard on shingles across sections")
+    duplicates = {}
+    canonical = []
+    for page in sorted(pages, key=lambda page: page["slug"]):
+        words = shingles(page["markdown"])
+        for original, original_words in canonical:
+            if original["section"] == page["section"]:
+                continue
+            union_size = len(words | original_words)
+            if union_size and len(words & original_words) / union_size >= threshold:
+                duplicates[page["slug"]] = original["slug"]
+                break
+        else:
+            canonical.append((page, words))
+    return duplicates
 
 
 # ------------------------------------------------------------------ 3. compile
@@ -127,8 +171,17 @@ def compile_topic(topic: str, member_facts: list[tuple[str, str]], related_facts
     member_facts / related_facts: [(slug, fact)]. Related facts come from pages NOT tagged with this
     topic; they are what lets the compiler notice cross-page conflicts. duplicates: [(dup, canonical)].
     """
-    # Part 4 — TODO: format the facts by source, call the strong model
-    raise NotImplementedError("TODO(Part 4): format the facts by source, call the strong model")
+    members = "\n".join(f"- [{slug}] {fact}" for slug, fact in member_facts)
+    related = "\n".join(f"- [{slug}] {fact}" for slug, fact in related_facts)
+    aliases = "\n".join(f"- [{duplicate}] duplicates [{original}]" for duplicate, original in duplicates)
+    prompt = (
+        f"Topic: {topic} — {TOPICS[topic]}\n"
+        f"Allowed related topic IDs: {', '.join(t for t in TOPICS if t != topic)}\n\n"
+        f"Facts from pages tagged with this topic:\n{members or '(none)'}\n\n"
+        f"Related facts from other pages:\n{related or '(none)'}\n\n"
+        f"Duplicate page aliases (for reference, not additional evidence):\n{aliases or '(none)'}"
+    )
+    return llm.chat(prompt, system=COMPILE_SYSTEM, tier="strong", max_tokens=3000).strip()
 
 
 def build(limit: int | None = None) -> dict:
@@ -159,11 +212,14 @@ def build(limit: int | None = None) -> dict:
 
     for old in config.WIKI_DIR.glob("*.md"):
         old.unlink()
+    _wiki_retriever.cache_clear()
     lint = []
     for (topic, *_), text in zip(jobs, articles):
         (config.WIKI_DIR / f"{topic}.md").write_text(text + "\n", encoding="utf-8")
-        lint += [f"- **{topic}**: {line.lstrip('- ').strip()}" for line in text.splitlines()
-                 if "CONFLICT" in line.upper() and line.lstrip().startswith("-")]
+        for line in text.splitlines():
+            match = re.match(r"^\s*(?:[-*+]\s+)?\*{0,2}CONFLICT:\*{0,2}\s*(.+)$", line, re.I)
+            if match:
+                lint.append(f"- **{topic}**: CONFLICT: {match[1]}")
     index = ["# Graph Nexus wiki — index", "", "## Topics", ""]
     index += [f"- [{t}]({t}.md) — {TOPICS[t]} ({len(by_topic[t])} pages)" for t in sorted(by_topic)]
     index += ["", "## Pages", ""]
@@ -210,7 +266,9 @@ def answer(question: str, k: int = 6) -> dict:
     chunks = _wiki_retriever().search(question, k)
     context = "\n\n".join(f"[{c['slug']}] {c['text']}" for c in chunks)
     known = {p["slug"] for p in load_pages()}
-    cited = [s for s in re.findall(r"\[([a-z0-9][a-z0-9-]*)", context) if s in known]
+    cited = []
+    for citation in re.findall(r"\[([a-z0-9,-][a-z0-9,\s-]*)\]", context):
+        cited.extend(slug for part in citation.split(",") if (slug := part.strip()) in known)
     return {"answer": generate(question, context), "pages": list(dict.fromkeys(cited)),
             "wiki_pages": list(dict.fromkeys(c["slug"] for c in chunks)), "context_tokens": llm.approx_tokens(context)}
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 from collections import defaultdict
 
@@ -24,7 +25,7 @@ ABSTAIN = "the documentation does not cover this"
 
 
 def _systems() -> dict:
-    from . import agentic_rag, compile_wiki, flat_rag, graph_rag
+    from . import agentic_rag, compile_wiki, flat_rag, global_rag, graph_rag
     return {
         "closed_book": flat_rag.closed_book,
         "flat": flat_rag.answer,
@@ -32,19 +33,20 @@ def _systems() -> dict:
         "wiki": compile_wiki.answer,
         "graph": graph_rag.answer,
         "hybrid": lambda q: graph_rag.answer(q, hybrid=True),
+        "global": global_rag.answer,
     }
 
 
 def load_questions() -> list[dict]:
-    return json.loads((config.DATA / "questions.json").read_text())
+    return json.loads((config.DATA / "questions.json").read_text(encoding="utf-8"))
 
 
 # --------------------------------------------------------------------------- metrics
 def page_recall(pages: list[str], gold: list[str]) -> float | None:
     """Fraction of gold pages that appear in `pages`. None when there are no gold pages
     (unanswerable questions), so they do not distort the average."""
-    # Part 7 — TODO: recall over gold pages, None for empty gold
-    raise NotImplementedError("TODO(Part 7): recall over gold pages, None for empty gold")
+    gold_pages = set(gold)
+    return len(gold_pages.intersection(pages)) / len(gold_pages) if gold_pages else None
 
 
 JUDGE_SYSTEM = """You grade answers about a software SDK against a reference answer.
@@ -64,8 +66,22 @@ def judge(q: dict, answer: str) -> dict:
     """LLM-as-judge on the strong tier. Returns {"score": float in {0, 0.5, 1}, "reason": str}.
     Shortcut without an LLM call: for an unanswerable question, an answer containing ABSTAIN
     scores 1. Clamp anything unexpected to the nearest allowed value."""
-    # Part 7 — TODO: abstention shortcut, prompt, parse, clamp
-    raise NotImplementedError("TODO(Part 7): abstention shortcut, prompt, parse, clamp")
+    if q["type"] == "unanswerable" and ABSTAIN in answer.lower():
+        return {"score": 1.0, "reason": "The answer explicitly states that the docs do not cover it."}
+    prompt = json.dumps({"question": q["question"], "reference": q["expected"], "answer": answer},
+                        ensure_ascii=False)
+    for budget in (1024, 4096):
+        verdict = llm.parse_json(llm.chat(prompt, system=JUDGE_SYSTEM, tier="strong", max_tokens=budget))
+        if not isinstance(verdict, dict) or isinstance(verdict.get("score"), bool):
+            continue
+        try:
+            score = float(verdict["score"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(score):
+            return {"score": min((0.0, 0.5, 1.0), key=lambda value: abs(value - score)),
+                    "reason": str(verdict.get("reason", ""))}
+    return {"score": 0.0, "reason": "Judge did not return a valid score."}
 
 
 # --------------------------------------------------------------------------- run
@@ -75,7 +91,7 @@ def run_one(system: str, fn, q: dict) -> dict:
     t0 = time.perf_counter()
     try:
         out = fn(q["question"])
-        error = None
+        error = None if out["answer"].strip() else "The model returned an empty answer."
     except Exception as e:                                   # a broken system must not kill the run
         out, error = {"answer": "", "pages": []}, f"{type(e).__name__}: {e}"
     latency = time.perf_counter() - t0
@@ -95,7 +111,7 @@ def run_one(system: str, fn, q: dict) -> dict:
             "context_tokens": out.get("context_tokens")}
 
 
-def run(systems: list[str], ids: list[str] | None = None) -> None:
+def run(systems: list[str], ids: list[str] | None = None, rerun: bool = False) -> None:
     table = _systems()
     unknown = set(systems) - set(table)
     if unknown:
@@ -103,10 +119,13 @@ def run(systems: list[str], ids: list[str] | None = None) -> None:
     questions = [q for q in load_questions() if not ids or q["id"] in ids]
     done = set()
     if RESULTS.exists():
-        done = {(r["system"], r["id"]) for r in map(json.loads, RESULTS.read_text().splitlines())}
-    jobs = [(s, q) for s in systems for q in questions if (s, q["id"]) not in done]
+        latest = {(r["system"], r["id"]): r
+                  for r in map(json.loads, RESULTS.read_text(encoding="utf-8").splitlines())}
+        done = {key for key, r in latest.items()
+                if not r["error"] and r["answer"].strip() and r["reason"] != "Judge did not return a valid score."}
+    jobs = [(s, q) for s in systems for q in questions if rerun or (s, q["id"]) not in done]
     print(f"{len(jobs)} runs to do ({len(done)} already in {RESULTS.name}), {config.WORKERS} workers")
-    with RESULTS.open("a") as f:
+    with RESULTS.open("a", encoding="utf-8") as f:
         for i, row in enumerate(llm.imap(lambda job: run_one(job[0], table[job[0]], job[1]), jobs), 1):
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
             f.flush()
@@ -148,7 +167,7 @@ def _price_line(rows) -> str:
 def report() -> str:
     if not RESULTS.exists():
         raise SystemExit("no results yet: run `python -m kb.benchmark` first")
-    rows = [json.loads(line) for line in RESULTS.read_text().splitlines()]
+    rows = [json.loads(line) for line in RESULTS.read_text(encoding="utf-8").splitlines()]
     latest = {(r["system"], r["id"]): r for r in rows}          # last run wins
     by_sys = defaultdict(list)
     for r in latest.values():
@@ -185,11 +204,33 @@ def report() -> str:
     for qid in sorted({r["id"] for r in latest.values()}):
         typ = next(r["type"] for r in latest.values() if r["id"] == qid)
         lines.append(f"| {qid} | {typ} | " + " | ".join(_fmt(latest.get((s, qid), {}).get("score"), nd=1) for s in order) + " |")
+    bonus_types = {"multi_hop", "cross_component", "conflict"}
+    bonus_scores = {
+        system: {row["id"]: row["score"] for row in by_sys[system] if row["type"] in bonus_types}
+        for system in ("flat", "graph", "hybrid")
+    }
+    baseline = bonus_scores["flat"]
+    if baseline and all(scores.keys() == baseline.keys() for scores in bonus_scores.values()):
+        flat_accuracy = _mean(baseline.values())
+        lines += ["", "## Bonus: graph vs flat", "",
+                  f"Paired comparison on {len(baseline)} multi-hop, cross-component and conflict questions.", "",
+                  "| system | accuracy | difference vs flat (percentage points) |", "|---|---|---|"]
+        for system, scores in bonus_scores.items():
+            accuracy = _mean(scores.values())
+            lines.append(f"| {system} | {accuracy:.2%} | {(accuracy - flat_accuracy) * 100:+.2f} |")
+    if "global" in by_sys:
+        lines += ["", "## Bonus: global summaries", "",
+                  "| id | flat | graph | hybrid | global |", "|---|---|---|---|---|"]
+        for row in sorted(by_sys["global"], key=lambda r: r["id"]):
+            qid = row["id"]
+            scores = [_fmt(latest.get((s, qid), {}).get("score"), nd=1)
+                      for s in ("flat", "graph", "hybrid", "global")]
+            lines.append(f"| {qid} | " + " | ".join(scores) + " |")
     lines += ["", "Prices come from PRICE_* in .env at run time (placeholders unless you set them); "
               "indexing cost is priced when the index is built. "
               "Latency = max(wall time, recorded LLM time): cache hits replay the original call latency."]
     text = "\n".join(lines) + "\n"
-    REPORT.write_text(text)
+    REPORT.write_text(text, encoding="utf-8")
     return text
 
 
@@ -198,7 +239,8 @@ if __name__ == "__main__":
     ap.add_argument("--systems", default="closed_book,flat,agentic,wiki,graph,hybrid")
     ap.add_argument("--ids", help="comma-separated question ids, e.g. q01,q11")
     ap.add_argument("--report", action="store_true", help="only rebuild the report")
+    ap.add_argument("--rerun", action="store_true", help="refresh the selected results, keeping prior rows")
     args = ap.parse_args()
     if not args.report:
-        run(args.systems.split(","), args.ids.split(",") if args.ids else None)
+        run(args.systems.split(","), args.ids.split(",") if args.ids else None, rerun=args.rerun)
     print(report())
