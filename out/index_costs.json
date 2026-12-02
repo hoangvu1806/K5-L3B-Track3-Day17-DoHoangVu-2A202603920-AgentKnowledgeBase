@@ -1,0 +1,72 @@
+{
+  "wiki": {
+    "pages": 110,
+    "topics": 22,
+    "duplicates": 16,
+    "conflict_lines": 6,
+    "calls": 139,
+    "input_tokens": 224303,
+    "output_tokens": 203101,
+    "llm_seconds": 1065.8,
+    "cost_usd": 0.1281
+  },
+  "graph": {
+    "nodes": 1080,
+    "edges": 3520,
+    "edge_layers": {
+      "deterministic": 1242,
+      "derived": 1588,
+      "llm": 690
+    },
+    "triple_validation": {
+      "candidates": 692,
+      "accepted": 690,
+      "invalid_evidence": 2
+    },
+    "node_types": {
+      "Symbol": 266,
+      "Feature": 204,
+      "Value": 142,
+      "Option": 122,
+      "Page": 110,
+      "Component": 66,
+      "Method": 59,
+      "Library": 32,
+      "Event": 30,
+      "Mode": 27,
+      "Section": 11,
+      "Object": 11
+    },
+    "relations": {
+      "MENTIONED_IN": 1058,
+      "RELATED": 530,
+      "MENTIONS": 434,
+      "LINKS_TO": 347,
+      "MEMBER_OF": 256,
+      "CONFIGURED_BY": 244,
+      "REQUIRES": 131,
+      "DEFAULT_IS": 122,
+      "IN_SECTION": 110,
+      "PART_OF": 96,
+      "NEXT": 95,
+      "ALTERNATIVE_TO": 36,
+      "IGNORES": 32,
+      "INCOMPATIBLE_WITH": 22,
+      "REPLACED_BY": 7
+    },
+    "calls": 110,
+    "input_tokens": 138101,
+    "output_tokens": 156938,
+    "llm_seconds": 1512.8,
+    "cost_usd": 0.0923
+  },
+  "global": {
+    "communities": 6,
+    "pages": 110,
+    "calls": 6,
+    "input_tokens": 77997,
+    "output_tokens": 14838,
+    "llm_seconds": 136.5,
+    "cost_usd": 0.0152
+  }
+}
